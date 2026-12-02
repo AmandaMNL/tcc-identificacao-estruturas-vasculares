@@ -1,204 +1,94 @@
-import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import neo4j from 'neo4j-driver';
+import neo4j, { type Session } from 'neo4j-driver';
 import sharp from 'sharp';
+import config from '../config.ts';
 import { Neo4jService } from './neo4j.service.ts';
-import type { ImageSignature } from './image.signature.ts';
-import type { PromptReferenceImage } from './openrouter.service.ts';
+import { VESSEL_CATEGORY_IDS, type Box2d, type VesselLabel } from './geometry.ts';
 
-type Neo4jImageNode = {
-  id: number | string;
-  file_name: string;
+export type EncodedImage = { base64: string; mimeType: string };
+
+export type ExampleVessel = { id: number; label: VesselLabel; box_2d: Box2d };
+
+export type RagExample = {
+  imageId: string;
+  patient: string;
+  similarity: number;
   width: number;
   height: number;
-  raw_json?: string;
+  image: EncodedImage;
+  vessels: ExampleVessel[];
 };
 
-type Neo4jTileNode = {
-  id: number | string;
-  key?: number | string;
-  file_name?: string;
-  local_patient_folder?: string;
-  local_relative_file_name?: string;
-  width?: number;
-  height?: number;
-  mpp?: number;
-  global_x?: number;
-  global_y?: number;
-  raw_json?: string;
+export type GalleryCrop = {
+  label: VesselLabel;
+  imageId: string;
+  diameterUm: number;
+  image: EncodedImage;
 };
 
-export type CategorySummary = {
-  categoryId: number;
-  categoryName: string;
+export type CategoryStats = {
+  id: number;
+  name: string;
   annotationCount: number;
-  totalArea: number;
-};
-
-export type AnnotationSample = {
-  annotationId: number | string;
-  categoryId: number | string;
-  categoryName: string;
-  area: number;
-  bboxJson: string | null;
-  segmentationJson: string | null;
+  diameterUm: { p10: number; p50: number; p90: number };
+  aspectRatio: { p50: number; p90: number };
 };
 
 export type RagContextResult = {
-  fileName: string;
-  image: Neo4jImageNode;
-  tile: Neo4jTileNode | null;
-  topCategories: CategorySummary[];
-  topAnnotations: AnnotationSample[];
-  referenceImages: PromptReferenceImage[];
+  examples: RagExample[];
+  gallery: GalleryCrop[];
+  categoryStats: CategoryStats[];
+  /** Resumo textual do que foi recuperado (vai para o estado e para o modo sem imagem). */
   promptContext: string;
 };
 
-type ArtifactDescriptor = {
-  role: 'imageRaw' | 'imageAnnotated' | 'mask';
-  fileName: string;
-  resolvedPath: string;
-  mimeType: string;
-};
-
-type ArtifactBundle = {
-  imageRaw: ArtifactDescriptor | null;
-  imageAnnotated: ArtifactDescriptor | null;
-  mask: ArtifactDescriptor | null;
-  annotationManifestPath: string | null;
-};
+export type RagRetriever = Pick<RagService, 'getImageContext'>;
 
 const ROOT = process.cwd();
-const MIME_BY_EXTENSION: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
+const CANDIDATE_POOL = 12;
+
+const toNumber = (value: unknown): number => (neo4j.isInt(value) ? value.toNumber() : Number(value ?? 0));
+
+const encodeJpeg = async (pipeline: ReturnType<typeof sharp>, quality: number): Promise<EncodedImage> => ({
+  base64: (await pipeline.jpeg({ quality }).toBuffer()).toString('base64'),
+  mimeType: 'image/jpeg',
+});
+
+const resolveDataPath = (relativePath: string) => path.resolve(ROOT, relativePath);
+
+/** Recorte do vaso com margem (contexto ao redor ajuda a ver o anel/lúmen). */
+const cropVessel = async (rawPath: string, bbox: number[], width: number, height: number): Promise<EncodedImage> => {
+  const [x, y, w, h] = bbox;
+  const side = Math.max(96, Math.max(w, h) * 2);
+  const left = Math.max(0, Math.round(x + w / 2 - side / 2));
+  const top = Math.max(0, Math.round(y + h / 2 - side / 2));
+  const cropWidth = Math.max(1, Math.min(width - left, Math.round(side)));
+  const cropHeight = Math.max(1, Math.min(height - top, Math.round(side)));
+
+  return encodeJpeg(
+    sharp(resolveDataPath(rawPath), { failOn: 'none' })
+      .extract({ left, top, width: cropWidth, height: cropHeight })
+      .resize({ width: 224, height: 224, fit: 'inside' }),
+    90,
+  );
 };
 
-const toMimeType = (filePath: string): string => MIME_BY_EXTENSION[path.extname(filePath).toLowerCase()] ?? 'image/png';
-
-const compactImageForPrompt = async (filePath: string, role: ArtifactDescriptor['role']): Promise<PromptReferenceImage> => {
-  const isMask = role === 'mask';
-  const transformed = isMask
-    ? await sharp(filePath).resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true }).png().toBuffer()
-    : await sharp(filePath).resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 65, progressive: true }).toBuffer();
-
-  return {
-    label: role,
-    base64: transformed.toString('base64'),
-    mimeType: isMask ? 'image/png' : 'image/jpeg',
-  };
-};
-
-const resolveArtifactBundle = (fileName: string, tile: Neo4jTileNode | null): ArtifactBundle => {
-  const normalizedFileName = fileName.replaceAll('\\', '/');
-  const localRelativeFileName = (tile?.local_relative_file_name ?? normalizedFileName).replaceAll('\\', '/');
-  const ext = path.extname(localRelativeFileName) || '.png';
-  const baseName = path.basename(localRelativeFileName, ext);
-  const patientFolder = tile?.local_patient_folder?.trim() || path.basename(path.dirname(localRelativeFileName));
-  const cohortName = localRelativeFileName.split('/')[0] ?? 'DCIS';
-  const rawPath = path.resolve(ROOT, 'data/imagesRaw', localRelativeFileName);
-  const annotatedPath = path.resolve(ROOT, 'data/images', path.dirname(localRelativeFileName), `${baseName}_rgb_labels.png`);
-  const maskPath = path.resolve(ROOT, 'data/mask', path.dirname(localRelativeFileName), `${baseName}_rgb_labels.png`);
-  const annotationManifestPath = path.resolve(ROOT, 'data/annotations', cohortName, patientFolder, `${cohortName}.${patientFolder}.2.json`);
-
-  const toDescriptor = (role: ArtifactDescriptor['role'], resolvedPath: string, derivedFileName: string): ArtifactDescriptor | null => {
-    if (!existsSync(resolvedPath)) {
-      return null;
+/** Escolhe ate `count` candidatos priorizando pacientes diferentes (o paciente de teste e inedito). */
+const pickDiverse = <T extends { patient: string }>(candidates: T[], count: number): T[] => {
+  const picked: T[] = [];
+  const seenPatients = new Set<string>();
+  for (const candidate of candidates) {
+    if (picked.length >= count) break;
+    if (!seenPatients.has(candidate.patient)) {
+      picked.push(candidate);
+      seenPatients.add(candidate.patient);
     }
-
-    return {
-      role,
-      fileName: derivedFileName,
-      resolvedPath,
-      mimeType: toMimeType(resolvedPath),
-    };
-  };
-
-  return {
-    imageRaw: toDescriptor('imageRaw', rawPath, normalizedFileName),
-    imageAnnotated: toDescriptor('imageAnnotated', annotatedPath, `${baseName}_rgb_labels.png`),
-    mask: toDescriptor('mask', maskPath, `${baseName}_rgb_labels.png`),
-    annotationManifestPath: existsSync(annotationManifestPath) ? annotationManifestPath : null,
-  };
-};
-
-type NearbyImageSample = {
-  imageId: number | string;
-  fileName: string;
-  tileKey: number | string | null;
-  globalX: number;
-  globalY: number;
-  spatialDistance: number;
-};
-
-type VisualCandidateSample = {
-  imageId: number | string;
-  fileName: string;
-  visualDistance: number;
-  annotationCount: number;
-  hasTile: boolean;
-};
-
-function asNumber(value: unknown): number {
-  if (typeof value === 'number') {
-    return value;
   }
-
-  if (neo4j.isInt(value)) {
-    return value.toNumber();
+  for (const candidate of candidates) {
+    if (picked.length >= count) break;
+    if (!picked.includes(candidate)) picked.push(candidate);
   }
-
-  if (value === null || value === undefined) {
-    return 0;
-  }
-
-  return Number(value);
-}
-
-function asPreciseInteger(value: unknown): number | string {
-  if (neo4j.isInt(value)) {
-    return value.inSafeRange() ? value.toNumber() : value.toString();
-  }
-
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      return 0;
-    }
-
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      return Math.trunc(value).toString();
-    }
-
-    return value;
-  }
-
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-
-    if (/^-?\d+$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      return Number.isSafeInteger(parsed) ? parsed : trimmed;
-    }
-
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-
-  if (value === null || value === undefined) {
-    return 0;
-  }
-
-  return asNumber(value);
-}
-
-const clampTopK = (value: number): number => {
-  if (!Number.isFinite(value)) {
-    return 3;
-  }
-
-  return Math.max(1, Math.min(10, Math.trunc(value)));
+  return picked;
 };
 
 export class RagService {
@@ -212,340 +102,173 @@ export class RagService {
     await this.neo4jService.close();
   }
 
-  async getImageContext(imageSignature: string, topK = 3): Promise<RagContextResult> {
-    const limitedTopK = clampTopK(topK);
-    const neighborLimit = Math.max(3, limitedTopK * 3);
-    const visualCandidateLimit = Math.max(5, limitedTopK * 4);
-    if (!imageSignature?.trim()) {
-      throw new Error('imageSignature is required for proximity retrieval.');
+  async getImageContext(embedding: number[], topK = config.topK): Promise<RagContextResult> {
+    if (!Array.isArray(embedding) || embedding.length === 0) {
+      throw new Error('imageEmbedding e obrigatorio para a busca no RAG.');
     }
 
-    const signature = JSON.parse(imageSignature) as ImageSignature;
-
+    const exampleCount = Math.max(0, Math.min(4, Math.trunc(topK)));
     const session = this.neo4jService.createSession();
 
     try {
-      const proximityImageResult = await session.executeRead((tx) =>
-        tx.run(
-          `
-          MATCH (i:Image)
-          WHERE i.sig_m0 IS NOT NULL
-            AND i.sig_m1 IS NOT NULL
-            AND i.sig_m2 IS NOT NULL
-            AND i.sig_m3 IS NOT NULL
-            AND i.sig_m4 IS NOT NULL
-            AND i.sig_m5 IS NOT NULL
-            AND i.sig_m6 IS NOT NULL
-            AND i.sig_m7 IS NOT NULL
-          WITH i,
-               sqrt(
-                 ((coalesce(i.sig_m0, 0) - $sig_m0) * (coalesce(i.sig_m0, 0) - $sig_m0)) +
-                 ((coalesce(i.sig_m1, 0) - $sig_m1) * (coalesce(i.sig_m1, 0) - $sig_m1)) +
-                 ((coalesce(i.sig_m2, 0) - $sig_m2) * (coalesce(i.sig_m2, 0) - $sig_m2)) +
-                 ((coalesce(i.sig_m3, 0) - $sig_m3) * (coalesce(i.sig_m3, 0) - $sig_m3)) +
-                 ((coalesce(i.sig_m4, 0) - $sig_m4) * (coalesce(i.sig_m4, 0) - $sig_m4)) +
-                 ((coalesce(i.sig_m5, 0) - $sig_m5) * (coalesce(i.sig_m5, 0) - $sig_m5)) +
-                 ((coalesce(i.sig_m6, 0) - $sig_m6) * (coalesce(i.sig_m6, 0) - $sig_m6)) +
-                 ((coalesce(i.sig_m7, 0) - $sig_m7) * (coalesce(i.sig_m7, 0) - $sig_m7))
-               ) +
-               abs(coalesce(i.sig_mean, 0) - $sig_mean) * 0.25 +
-               abs(coalesce(i.sig_std, 0) - $sig_std) * 0.25 AS visualDistance
-          OPTIONAL MATCH (t:Tile)-[:REFERS_TO_IMAGE]->(i)
-          WITH i, t, visualDistance,
-               CASE WHEN t.local_relative_file_name IS NOT NULL THEN 1 ELSE 0 END AS hasLocalTile
-          OPTIONAL MATCH (a:Annotation)-[:BELONGS_TO_IMAGE]->(i)
-          WITH i, t, visualDistance, hasLocalTile, count(a) AS annotationCount
-          RETURN i, t, visualDistance, annotationCount
-          ORDER BY
-            CASE WHEN hasLocalTile = 1 THEN 0 ELSE 1 END ASC,
-            CASE WHEN annotationCount > 0 THEN 0 ELSE 1 END ASC,
-            CASE WHEN t IS NOT NULL THEN 0 ELSE 1 END ASC,
-            visualDistance ASC,
-            annotationCount DESC,
-            i.id ASC
-          LIMIT 1
-          `,
-          {
-            sig_m0: signature.bands[0] ?? 0,
-            sig_m1: signature.bands[1] ?? 0,
-            sig_m2: signature.bands[2] ?? 0,
-            sig_m3: signature.bands[3] ?? 0,
-            sig_m4: signature.bands[4] ?? 0,
-            sig_m5: signature.bands[5] ?? 0,
-            sig_m6: signature.bands[6] ?? 0,
-            sig_m7: signature.bands[7] ?? 0,
-            sig_mean: signature.mean,
-            sig_std: signature.std,
-          },
-        ),
-      );
-
-      if (proximityImageResult.records.length === 0) {
-        throw new Error('Nenhuma imagem com assinatura visual foi encontrada no Neo4j. Rode o seed novamente para popular sig_m0..sig_m7.');
+      const candidates = await this.findSimilarImages(session, embedding);
+      if (candidates.length === 0) {
+        throw new Error('Nenhuma imagem com embedding no Neo4j. Rode `npm run neo4j:seed`.');
       }
 
-      const firstRecord = proximityImageResult.records[0];
-      const imageValue = firstRecord.get('i');
-      if (!imageValue) {
-        throw new Error('Imagem encontrada sem no Image correspondente no Neo4j.');
-      }
+      const selected = pickDiverse(candidates, exampleCount);
+      const categoryStats = await this.getCategoryStats(session);
+      const vesselsByImage = await this.getVesselsByImage(session, selected.map((c) => c.id));
 
-      const imageNode = imageValue.properties as Record<string, unknown>;
-      const matchedFileName = String(imageNode.file_name ?? '');
-      const tileValue = firstRecord.get('t');
-      const tileNode = tileValue?.properties as Record<string, unknown> | undefined;
-      const visualDistance = asNumber(firstRecord.get('visualDistance'));
-      const annotationCount = asNumber(firstRecord.get('annotationCount'));
-      const anchorX = tileNode?.global_x === undefined || tileNode?.global_x === null
-        ? null
-        : asNumber(tileNode.global_x);
-      const anchorY = tileNode?.global_y === undefined || tileNode?.global_y === null
-        ? null
-        : asNumber(tileNode.global_y);
-
-      const topCategoriesResult = await session.executeRead((tx) =>
-        tx.run(
-          `
-          MATCH (i:Image {file_name: $fileName})
-          MATCH (a:Annotation)-[:BELONGS_TO_IMAGE]->(i)
-          MATCH (a)-[:HAS_CATEGORY]->(c:Category)
-          RETURN
-            c.id AS categoryId,
-            c.name AS categoryName,
-            count(a) AS annotationCount,
-            sum(coalesce(a.area, 0)) AS totalArea
-          ORDER BY annotationCount DESC, totalArea DESC
-          LIMIT $topK
-          `,
-          { fileName: matchedFileName, topK: neo4j.int(limitedTopK) },
+      const examples: RagExample[] = await Promise.all(selected.map(async (candidate) => ({
+        imageId: candidate.id,
+        patient: candidate.patient,
+        similarity: candidate.score,
+        width: candidate.width,
+        height: candidate.height,
+        image: await encodeJpeg(
+          sharp(resolveDataPath(candidate.rawPath), { failOn: 'none' })
+            .resize({ width: config.exampleImageMaxSide, height: config.exampleImageMaxSide, fit: 'inside' }),
+          85,
         ),
-      );
+        vessels: vesselsByImage.get(candidate.id) ?? [],
+      })));
 
-      const topAnnotationsResult = await session.executeRead((tx) =>
-        tx.run(
-          `
-          MATCH (i:Image {file_name: $fileName})
-          MATCH (a:Annotation)-[:BELONGS_TO_IMAGE]->(i)
-          MATCH (a)-[:HAS_CATEGORY]->(c:Category)
-          RETURN
-            a.id AS annotationId,
-            c.id AS categoryId,
-            c.name AS categoryName,
-            coalesce(a.area, 0) AS area,
-            a.bbox_json AS bboxJson,
-            a.segmentation_json AS segmentationJson
-          ORDER BY area DESC
-          LIMIT $topK
-          `,
-          { fileName: matchedFileName, topK: neo4j.int(limitedTopK) },
-        ),
-      );
-
-      const visualCandidatesResult = await session.executeRead((tx) =>
-        tx.run(
-          `
-          MATCH (i:Image)
-          WHERE i.sig_m0 IS NOT NULL
-            AND i.sig_m1 IS NOT NULL
-            AND i.sig_m2 IS NOT NULL
-            AND i.sig_m3 IS NOT NULL
-            AND i.sig_m4 IS NOT NULL
-            AND i.sig_m5 IS NOT NULL
-            AND i.sig_m6 IS NOT NULL
-            AND i.sig_m7 IS NOT NULL
-          WITH i,
-               sqrt(
-                 ((coalesce(i.sig_m0, 0) - $sig_m0) * (coalesce(i.sig_m0, 0) - $sig_m0)) +
-                 ((coalesce(i.sig_m1, 0) - $sig_m1) * (coalesce(i.sig_m1, 0) - $sig_m1)) +
-                 ((coalesce(i.sig_m2, 0) - $sig_m2) * (coalesce(i.sig_m2, 0) - $sig_m2)) +
-                 ((coalesce(i.sig_m3, 0) - $sig_m3) * (coalesce(i.sig_m3, 0) - $sig_m3)) +
-                 ((coalesce(i.sig_m4, 0) - $sig_m4) * (coalesce(i.sig_m4, 0) - $sig_m4)) +
-                 ((coalesce(i.sig_m5, 0) - $sig_m5) * (coalesce(i.sig_m5, 0) - $sig_m5)) +
-                 ((coalesce(i.sig_m6, 0) - $sig_m6) * (coalesce(i.sig_m6, 0) - $sig_m6)) +
-                 ((coalesce(i.sig_m7, 0) - $sig_m7) * (coalesce(i.sig_m7, 0) - $sig_m7))
-               ) +
-               abs(coalesce(i.sig_mean, 0) - $sig_mean) * 0.25 +
-               abs(coalesce(i.sig_std, 0) - $sig_std) * 0.25 AS visualDistance
-          OPTIONAL MATCH (t:Tile)-[:REFERS_TO_IMAGE]->(i)
-          WITH i, t, visualDistance,
-               CASE WHEN t.local_relative_file_name IS NOT NULL THEN 1 ELSE 0 END AS hasLocalTile
-          OPTIONAL MATCH (a:Annotation)-[:BELONGS_TO_IMAGE]->(i)
-          WITH i, t, visualDistance, hasLocalTile, count(a) AS annotationCount
-          RETURN
-            i.id AS imageId,
-            i.file_name AS fileName,
-            visualDistance,
-            annotationCount,
-            t IS NOT NULL AS hasTile,
-            hasLocalTile = 1 AS hasLocalTile
-          ORDER BY
-            CASE WHEN hasLocalTile = 1 THEN 0 ELSE 1 END ASC,
-            CASE WHEN annotationCount > 0 THEN 0 ELSE 1 END ASC,
-            CASE WHEN t IS NOT NULL THEN 0 ELSE 1 END ASC,
-            visualDistance ASC,
-            annotationCount DESC,
-            i.id ASC
-          LIMIT $visualCandidateLimit
-          `,
-          {
-            sig_m0: signature.bands[0] ?? 0,
-            sig_m1: signature.bands[1] ?? 0,
-            sig_m2: signature.bands[2] ?? 0,
-            sig_m3: signature.bands[3] ?? 0,
-            sig_m4: signature.bands[4] ?? 0,
-            sig_m5: signature.bands[5] ?? 0,
-            sig_m6: signature.bands[6] ?? 0,
-            sig_m7: signature.bands[7] ?? 0,
-            sig_mean: signature.mean,
-            sig_std: signature.std,
-            visualCandidateLimit: neo4j.int(visualCandidateLimit),
-          },
-        ),
-      );
-
-      const nearbyImagesResult = anchorX === null || anchorY === null
-        ? { records: [] }
-        : await session.executeRead((tx) =>
-          tx.run(
-            `
-            MATCH (t:Tile)-[:REFERS_TO_IMAGE]->(i:Image)
-            WHERE t.global_x IS NOT NULL AND t.global_y IS NOT NULL
-            WITH i, t,
-                 sqrt(
-                   ((toFloat(t.global_x) - toFloat($anchorX)) * (toFloat(t.global_x) - toFloat($anchorX))) +
-                   ((toFloat(t.global_y) - toFloat($anchorY)) * (toFloat(t.global_y) - toFloat($anchorY)))
-                 ) AS spatialDistance
-            ORDER BY spatialDistance ASC, i.id ASC
-            RETURN
-              i.id AS imageId,
-              i.file_name AS fileName,
-              t.key AS tileKey,
-              coalesce(t.global_x, 0) AS globalX,
-              coalesce(t.global_y, 0) AS globalY,
-              spatialDistance
-            LIMIT $neighborLimit
-            `,
-            {
-              anchorX,
-              anchorY,
-              neighborLimit: neo4j.int(neighborLimit),
-            },
-          ),
-        );
-
-      const image: Neo4jImageNode = {
-        id: asPreciseInteger(imageNode.id),
-        file_name: String(imageNode.file_name ?? ''),
-        width: asNumber(imageNode.width),
-        height: asNumber(imageNode.height),
-        raw_json: imageNode.raw_json ? String(imageNode.raw_json) : undefined,
-      };
-
-      const tile: Neo4jTileNode | null = tileNode
-        ? {
-          id: asPreciseInteger(tileNode.id),
-          key: tileNode.key === undefined || tileNode.key === null ? undefined : asPreciseInteger(tileNode.key),
-          file_name: tileNode.file_name ? String(tileNode.file_name) : undefined,
-          local_patient_folder: tileNode.local_patient_folder ? String(tileNode.local_patient_folder) : undefined,
-          local_relative_file_name: tileNode.local_relative_file_name ? String(tileNode.local_relative_file_name) : undefined,
-          width: tileNode.width === undefined || tileNode.width === null ? undefined : asNumber(tileNode.width),
-          height: tileNode.height === undefined || tileNode.height === null ? undefined : asNumber(tileNode.height),
-          mpp: tileNode.mpp === undefined || tileNode.mpp === null ? undefined : Number(tileNode.mpp),
-          global_x: tileNode.global_x === undefined || tileNode.global_x === null ? undefined : asNumber(tileNode.global_x),
-          global_y: tileNode.global_y === undefined || tileNode.global_y === null ? undefined : asNumber(tileNode.global_y),
-          raw_json: tileNode.raw_json ? String(tileNode.raw_json) : undefined,
-        }
-        : null;
-
-      const topCategories: CategorySummary[] = topCategoriesResult.records.map((record) => ({
-        categoryId: asNumber(record.get('categoryId')),
-        categoryName: String(record.get('categoryName')),
-        annotationCount: asNumber(record.get('annotationCount')),
-        totalArea: asNumber(record.get('totalArea')),
-      }));
-
-      const topAnnotations: AnnotationSample[] = topAnnotationsResult.records.map((record) => ({
-        annotationId: asPreciseInteger(record.get('annotationId')),
-        categoryId: asPreciseInteger(record.get('categoryId')),
-        categoryName: String(record.get('categoryName')),
-        area: asNumber(record.get('area')),
-        bboxJson: record.get('bboxJson') === null ? null : String(record.get('bboxJson')),
-        segmentationJson: record.get('segmentationJson') === null ? null : String(record.get('segmentationJson')),
-      }));
-
-      const nearbyImages: NearbyImageSample[] = nearbyImagesResult.records.map((record) => ({
-        imageId: asPreciseInteger(record.get('imageId')),
-        fileName: String(record.get('fileName') ?? ''),
-        tileKey: record.get('tileKey') === null ? null : asPreciseInteger(record.get('tileKey')),
-        globalX: asNumber(record.get('globalX')),
-        globalY: asNumber(record.get('globalY')),
-        spatialDistance: asNumber(record.get('spatialDistance')),
-      }));
-
-      const visualCandidates: VisualCandidateSample[] = visualCandidatesResult.records.map((record) => ({
-        imageId: asPreciseInteger(record.get('imageId')),
-        fileName: String(record.get('fileName') ?? ''),
-        visualDistance: asNumber(record.get('visualDistance')),
-        annotationCount: asNumber(record.get('annotationCount')),
-        hasTile: Boolean(record.get('hasTile')),
-      }));
-
-      const artifacts = resolveArtifactBundle(image.file_name, tile);
-      const referenceImages = (await Promise.all(
-        [artifacts.imageRaw, artifacts.imageAnnotated, artifacts.mask]
-          .filter((artifact): artifact is ArtifactDescriptor => artifact !== null)
-          .map((artifact) => compactImageForPrompt(artifact.resolvedPath, artifact.role)),
-      ));
-      const annotationManifestText = artifacts.annotationManifestPath
-        ? readFileSync(artifacts.annotationManifestPath, 'utf-8')
-        : null;
-
-      const promptContext = JSON.stringify(
-        {
-          retrieval: {
-            strategy: 'visual_signature_plus_spatial_proximity',
-            input_signature: signature,
-            matched_visual_distance: visualDistance,
-            matched_annotation_count: annotationCount,
-            anchor_coordinates: {
-              global_x: anchorX,
-              global_y: anchorY,
-            },
-            visual_candidates: visualCandidates,
-            nearby_images: nearbyImages,
-          },
-          file_name: image.file_name,
-          image,
-          tile,
-          artifacts: {
-            image_raw: artifacts.imageRaw,
-            image_annotated: artifacts.imageAnnotated,
-            mask: artifacts.mask,
-            annotation_manifest_path: artifacts.annotationManifestPath,
-            annotation_manifest_json: annotationManifestText,
-          },
-          top_categories: topCategories,
-          top_annotations: topAnnotations,
-        },
-        null,
-        2,
+      const gallery = await this.getGallery(
+        session,
+        candidates.slice(0, 6).map((c) => c.id),
+        Math.max(0, Math.trunc(config.ragGalleryPerClass)),
       );
 
       return {
-        fileName: image.file_name,
-        image,
-        tile,
-        topCategories,
-        topAnnotations,
-        referenceImages,
-        promptContext,
+        examples,
+        gallery,
+        categoryStats,
+        promptContext: JSON.stringify({
+          retrieval: 'vector_index:image_embedding (cosseno)',
+          examples: examples.map((example) => ({
+            image: example.imageId,
+            similarity: Number(example.similarity.toFixed(4)),
+            vessels: example.vessels.length,
+          })),
+          gallery: gallery.map((crop) => ({ label: crop.label, image: crop.imageId })),
+          category_stats: categoryStats,
+        }),
       };
-    } catch (error) {
-      console.error('Erro ao obter contexto da imagem no Neo4j:', error);
-      throw error;
-    }
-    finally {
+    } finally {
       await session.close();
     }
+  }
+
+  private async findSimilarImages(session: Session, embedding: number[]) {
+    const params = { embedding, k: neo4j.int(CANDIDATE_POOL) };
+    const returnClause = `
+      WHERE i.vessel_count > 0
+      RETURN i.id AS id, i.patient AS patient, i.raw_path AS rawPath,
+             i.width AS width, i.height AS height, score
+      ORDER BY score DESC
+    `;
+
+    let result;
+    try {
+      result = await session.executeRead((tx) => tx.run(`
+        CALL db.index.vector.queryNodes('image_embedding', $k, $embedding) YIELD node AS i, score
+        ${returnClause}
+      `, params));
+    } catch (error) {
+      // Sem indice vetorial (ex.: seed antigo): cosseno por forca bruta (poucas dezenas de imagens).
+      console.warn('[rag] Indice vetorial indisponivel, usando busca exaustiva:', (error as Error).message);
+      result = await session.executeRead((tx) => tx.run(`
+        MATCH (i:Image) WHERE i.embedding IS NOT NULL
+        WITH i, vector.similarity.cosine(i.embedding, $embedding) AS score
+        ${returnClause}
+        LIMIT $k
+      `, params));
+    }
+
+    return result.records.map((record) => ({
+      id: String(record.get('id')),
+      patient: String(record.get('patient')),
+      rawPath: String(record.get('rawPath')),
+      width: toNumber(record.get('width')),
+      height: toNumber(record.get('height')),
+      score: toNumber(record.get('score')),
+    }));
+  }
+
+  private async getCategoryStats(session: Session): Promise<CategoryStats[]> {
+    const result = await session.executeRead((tx) => tx.run('MATCH (c:Category) RETURN c ORDER BY c.id'));
+    return result.records.map((record) => {
+      const c = record.get('c').properties as Record<string, unknown>;
+      return {
+        id: toNumber(c.id),
+        name: String(c.name),
+        annotationCount: toNumber(c.annotation_count),
+        diameterUm: { p10: toNumber(c.diameter_um_p10), p50: toNumber(c.diameter_um_p50), p90: toNumber(c.diameter_um_p90) },
+        aspectRatio: { p50: toNumber(c.aspect_ratio_p50), p90: toNumber(c.aspect_ratio_p90) },
+      };
+    });
+  }
+
+  private async getVesselsByImage(session: Session, imageIds: string[]): Promise<Map<string, ExampleVessel[]>> {
+    const result = await session.executeRead((tx) => tx.run(`
+      MATCH (a:Annotation {is_vessel: true})-[:BELONGS_TO_IMAGE]->(i:Image)
+      WHERE i.id IN $imageIds
+      MATCH (a)-[:HAS_CATEGORY]->(c:Category)
+      RETURN i.id AS imageId, a.id AS id, c.id AS categoryId, a.box_2d AS box
+      ORDER BY i.id, a.box_2d[0], a.box_2d[1]
+    `, { imageIds }));
+
+    const byImage = new Map<string, ExampleVessel[]>();
+    for (const record of result.records) {
+      const imageId = String(record.get('imageId'));
+      const label = VESSEL_CATEGORY_IDS[toNumber(record.get('categoryId'))];
+      if (!label) continue;
+      const list = byImage.get(imageId) ?? [];
+      list.push({
+        id: list.length + 1,
+        label,
+        box_2d: (record.get('box') as unknown[]).map(toNumber) as Box2d,
+      });
+      byImage.set(imageId, list);
+    }
+    return byImage;
+  }
+
+  /** Vasos tipicos de cada classe (diametro proximo da mediana), preferindo as imagens mais semelhantes. */
+  private async getGallery(session: Session, preferredImageIds: string[], perClass: number): Promise<GalleryCrop[]> {
+    if (perClass === 0) return [];
+
+    const crops: GalleryCrop[] = [];
+    for (const [categoryId, label] of Object.entries(VESSEL_CATEGORY_IDS)) {
+      const result = await session.executeRead((tx) => tx.run(`
+        MATCH (c:Category {id: $categoryId})<-[:HAS_CATEGORY]-(a:Annotation)-[:BELONGS_TO_IMAGE]->(i:Image)
+        // Pontuacao: distancia (um) ate a mediana da classe + 10 um de penalidade fora das imagens preferidas.
+        WITH a, i,
+             abs(a.diameter_um - c.diameter_um_p50)
+               + CASE WHEN i.id IN $preferred THEN 0 ELSE 10 END AS score
+        ORDER BY score
+        WITH i, collect({bbox: a.bbox_px_json, diameter: a.diameter_um, score: score})[0] AS best
+        RETURN i.id AS imageId, i.raw_path AS rawPath, i.width AS width, i.height AS height, best
+        ORDER BY best.score
+        LIMIT $limit
+      `, { categoryId: neo4j.int(Number(categoryId)), preferred: preferredImageIds, limit: neo4j.int(perClass) }));
+
+      for (const record of result.records) {
+        const best = record.get('best') as { bbox: string; diameter: unknown };
+        crops.push({
+          label,
+          imageId: String(record.get('imageId')),
+          diameterUm: Math.round(toNumber(best.diameter)),
+          image: await cropVessel(
+            String(record.get('rawPath')),
+            JSON.parse(best.bbox) as number[],
+            toNumber(record.get('width')),
+            toNumber(record.get('height')),
+          ),
+        });
+      }
+    }
+    return crops;
   }
 }

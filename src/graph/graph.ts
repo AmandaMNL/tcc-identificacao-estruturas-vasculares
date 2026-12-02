@@ -7,7 +7,7 @@ import { applyOverlay } from './nodes/apply.overlay.ts';
 import { saveResult } from './nodes/save.result.ts';
 import { responseNode } from './nodes/response.ts';
 import type { StructuredLlmService } from '../services/openrouter.service.ts';
-import type { RagService } from '../services/rag.service.ts';
+import type { RagRetriever } from '../services/rag.service.ts';
 import type { ImageAnnotatorService } from '../services/image.annotator.ts';
 import config from '../config.ts';
 
@@ -18,7 +18,7 @@ export const schema = MessagesZodState.extend({
   imageMimeType: z.string().default('image/png'),
   imageWidth: z.number().int().nonnegative().default(0),
   imageHeight: z.number().int().nonnegative().default(0),
-  imageSignature: z.string().default(''),
+  imageEmbedding: z.array(z.number()).default([]),
   responseImagePath: z.string().default(''),
   responseJsonPath: z.string().default(''),
   responseError: z.string().default(''),
@@ -31,8 +31,8 @@ export type GraphState = z.infer<typeof schema>;
 
 export type GraphDependencies = {
   llmClient: StructuredLlmService;
-  ragService: RagService;
-  imageAnnotatorService: ImageAnnotatorService;
+  ragService: RagRetriever;
+  imageAnnotatorService: Pick<ImageAnnotatorService, 'annotateFromCoordinates' | 'saveBase64Image'>;
   topK?: number;
   sendImageToLlm?: boolean;
   receivedImage?: boolean;

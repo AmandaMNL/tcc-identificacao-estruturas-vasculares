@@ -127,7 +127,20 @@ const strokeColorForLabel = (label?: string): string => {
   }
 };
 
-const detectImageExtension = (buffer: Buffer): string => {
+const shortLabel = (label?: string): string => {
+  switch ((label ?? '').trim()) {
+    case 'not dilated vessel':
+      return 'ND';
+    case 'Intermediately dilated vessel':
+      return 'ID';
+    case 'highly dilated vessel':
+      return 'HD';
+    default:
+      return 'V';
+  }
+};
+
+const detectImageExtension =(buffer: Buffer): string => {
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return 'jpg';
   }
@@ -178,13 +191,14 @@ export class ImageAnnotatorService {
 
         const fillOpacity = (0.18 + (confidence * 0.18)).toFixed(2);
         const anchor = anchorPointForContour(normalizedContour, width, height) ?? { x: 0, y: 0 };
-        const labelText = escapeXml(`${structure.label ?? 'vessel'} ${confidence.toFixed(2)}`);
+        // Siglas curtas: imagens tem dezenas de vasos e rotulos longos encobrem o tecido.
+        const labelText = escapeXml(`${shortLabel(structure.label)} ${confidence.toFixed(2)}`);
 
         return `
           <g>
-            <polygon points="${polygonPoints}" fill="${stroke}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="4" stroke-linejoin="round" stroke-linecap="round" data-confidence="${confidence.toFixed(2)}" />
-            <rect x="${anchor.x}" y="${Math.max(0, anchor.y - 18)}" width="180" height="20" rx="4" fill="rgba(0,0,0,0.55)" />
-            <text x="${anchor.x + 5}" y="${Math.max(12, anchor.y - 4)}" fill="#ffffff" font-size="12" font-family="sans-serif">${labelText}</text>
+            <polygon points="${polygonPoints}" fill="${stroke}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" data-confidence="${confidence.toFixed(2)}" />
+            <rect x="${anchor.x}" y="${Math.max(0, anchor.y - 16)}" width="62" height="16" rx="3" fill="rgba(0,0,0,0.55)" />
+            <text x="${anchor.x + 4}" y="${Math.max(11, anchor.y - 4)}" fill="#ffffff" font-size="11" font-family="sans-serif">${labelText}</text>
           </g>
         `;
       })

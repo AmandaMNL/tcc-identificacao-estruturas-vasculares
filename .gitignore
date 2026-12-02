@@ -1,5 +1,8 @@
 node_modules/
 .env
 
+# Relatorios gerados por `npm run evaluate`
+reports/
+
 # LangGraph API
 .langgraph_api
