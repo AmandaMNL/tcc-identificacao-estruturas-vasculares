@@ -5,20 +5,23 @@ import { RagService } from '../src/services/rag.service.ts';
 import { OpenRouterService } from '../src/services/openrouter.service.ts';
 import { ImageAnnotatorService } from '../src/services/image.annotator.ts';
 
-test('graph should use image from data and prompt builders from image.analiser.ts', async () => {
-  const imagePath = 'data/imagesRaw/DCIS/Patient_001/10.png';
-  const imageBase64 = readFileSync(imagePath).toString('base64');
+// Execucao real (Neo4j + OpenRouter) em uma imagem do paciente de holdout.
+// Para metricas, use `npm run evaluate`.
+test('pipeline real em uma imagem do holdout', async () => {
+  const imageBase64 = readFileSync('data/imagesRaw/DCIS/Patient_001/10.png').toString('base64');
+  const ragService = new RagService();
 
-  const graph = buildGraph({
-    llmClient: new OpenRouterService(),
-    ragService: new RagService(),
-    imageAnnotatorService: new ImageAnnotatorService(),
-  });
+  try {
+    const graph = buildGraph({
+      llmClient: new OpenRouterService(),
+      ragService,
+      imageAnnotatorService: new ImageAnnotatorService(),
+    });
 
-  const result = await graph.invoke({
-    imageBase64,
-  });
-
-  const parsedResponse = JSON.parse(result.llmResponse);
-  console.log('Parsed LLM Response:', parsedResponse);
+    const result = await graph.invoke({ imageBase64 });
+    const { annotated_image_base64: _image, ...parsed } = JSON.parse(result.llmResponse);
+    console.log('Resposta:', JSON.stringify(parsed, null, 2));
+  } finally {
+    await ragService.close();
+  }
 });

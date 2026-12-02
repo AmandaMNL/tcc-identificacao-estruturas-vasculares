@@ -2,6 +2,7 @@ import { ChatOpenAI } from '@langchain/openai';
 import config from '../config.ts';
 import { z } from 'zod';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
+import type { PromptPart } from '../prompts/image.analiser.ts';
 
 type MultimodalContentPart =
   | { type: 'text'; text: string }
@@ -11,12 +12,6 @@ export type LLMResponse = {
   model: string;
   content: string;
 }
-
-export type PromptReferenceImage = {
-  label: string;
-  base64: string;
-  mimeType: string;
-};
 
 type StructuredLlmResult<T> = {
   success: boolean;
@@ -30,13 +25,11 @@ export type StructuredLlmService = {
     userPrompt: string,
     schema: z.ZodSchema,
   ): Promise<StructuredLlmResult<Record<string, unknown>>>;
+  /** Mensagem multimodal: texto e imagens intercalados na ordem de `parts`. */
   generateStructuredFromImage(
     systemPrompt: string,
-    userTextPrompt: string,
-    imageBase64: string,
+    parts: PromptPart[],
     schema: z.ZodSchema,
-    imageMimeType?: string,
-    referenceImages?: PromptReferenceImage[],
   ): Promise<StructuredLlmResult<Record<string, unknown>>>;
 };
 
@@ -213,50 +206,20 @@ export class OpenRouterService implements StructuredLlmService {
 
   async generateStructuredFromImage(
     systemPrompt: string,
-    userTextPrompt: string,
-    imageBase64: string,
+    parts: PromptPart[],
     schema: z.ZodSchema,
-    imageMimeType = 'image/png',
-    referenceImages: PromptReferenceImage[] = [],
   ): Promise<StructuredLlmResult<Record<string, unknown>>> {
-    const compactRetrySuffix = ' IMPORTANT: keep JSON tiny and valid. Use max 384px longest side, JPEG quality 30, no data URL prefix, no extra keys, no extra text.';
+    const retryReminder = 'IMPORTANTE: a resposta anterior veio invalida ou truncada. Responda somente JSON valido e completo, sem texto extra.';
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       try {
-        const promptForAttempt = attempt === 1
-          ? userTextPrompt
-          : `${userTextPrompt}${compactRetrySuffix}`;
+        const content: MultimodalContentPart[] = parts.map((part) => (part.type === 'text'
+          ? { type: 'text', text: part.text }
+          : { type: 'image_url', image_url: { url: `data:${part.image.mimeType};base64,${part.image.base64}` } }));
 
-        const content: MultimodalContentPart[] = [
-          {
-            type: 'text',
-            text: promptForAttempt,
-          },
-        ];
-
-        for (const referenceImage of referenceImages) {
-          content.push({
-            type: 'text',
-            text: `Reference artifact: ${referenceImage.label}`,
-          });
-          content.push({
-            type: 'image_url',
-            image_url: {
-              url: `data:${referenceImage.mimeType};base64,${referenceImage.base64}`,
-            },
-          });
+        if (attempt > 1) {
+          content.push({ type: 'text', text: retryReminder });
         }
-
-        content.push({
-          type: 'text',
-          text: 'Query image to analyze.',
-        });
-        content.push({
-          type: 'image_url',
-          image_url: {
-            url: `data:${imageMimeType};base64,${imageBase64}`,
-          },
-        });
 
         const messages = [
           new SystemMessage(systemPrompt),

@@ -1,92 +1,145 @@
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import type { CategoryStats, EncodedImage, RagContextResult } from '../services/rag.service.ts';
 
-const COCO_PATH = path.resolve(process.cwd(), 'data/annotations/COCO_annotations.json');
-const MAX_CHARS_PER_ANNOTATION_FILE = 12000;
+// Prompt da analise de vasos. Estrutura:
+//  - system: tarefa, como as imagens se parecem, definicao das classes, armadilhas, formato.
+//  - user (multimodal): galeria de vasos por classe -> exemplos (imagem + resposta correta
+//    no MESMO formato da saida) -> imagem a analisar -> lembrete final do formato.
+// Coordenadas: box_2d = [ymin, xmin, ymax, xmax] normalizado 0-1000 (formato nativo do Gemini).
 
-const readFileText = (filePath: string) => {
-  if (!existsSync(filePath)) {
-    return `Arquivo nao encontrado: ${filePath}`;
-  }
+export type PromptPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; image: EncodedImage };
 
-  return readFileSync(filePath, 'utf-8');
-};
+const formatStats = (stats: CategoryStats[]) => stats
+  .filter((category) => category.id !== 4)
+  .map((category) => `- ${category.name}: diametro equivalente ~${category.diameterUm.p10}-${category.diameterUm.p90} um `
+    + `(mediana ${category.diameterUm.p50} um); razao de aspecto mediana ${category.aspectRatio.p50}; `
+    + `${category.annotationCount} anotacoes no dataset.`)
+  .join('\n');
 
-const truncateText = (text: string, maxChars: number) => {
-  if (text.length <= maxChars) {
-    return text;
-  }
+export const getSystemPrompt = (stats: CategoryStats[] = []) => `
+Voce e um analista de histopatologia especializado em linfonodos de drenagem tumoral (carcinoma ductal in situ de mama).
+Sua tarefa e DETECTAR e CLASSIFICAR vasos sanguineos do tipo HEV (high endothelial venules) em imagens de imunofluorescencia,
+seguindo o mesmo criterio de anotacao do dataset HEV-finder (Bekkhus et al., 2022).
 
-  const omittedChars = text.length - maxChars;
-  const marker = `[TRUNCATED: ${omittedChars} chars omitted to fit model context.]`;
-  const availableChars = maxChars - marker.length;
+# Como as imagens se parecem
+- Fundo preto. Resolucao de ~0,5 um/pixel; uma imagem tipica tem 1934 x ~917 px.
+- Os vasos aparecem como estruturas fechadas, ovais ou alongadas, formadas por um anel/rede de celulas com sinal VERDE,
+  geralmente com sinal VERMELHO/LARANJA no interior ou na parede.
+- Sinal AZUL difuso e pontilhado marca a regiao CCL21+ (zona de celulas T); ele NAO e um vaso.
+- Redes verdes difusas e irregulares, sem forma oval fechada (comuns nas bordas da imagem, como capsula/estroma),
+  NAO sao vasos anotados. Pontos vermelhos isolados tambem nao sao vasos.
 
-  if (availableChars <= 0) {
-    return marker;
-  }
+# Classes (use exatamente estes rotulos)
+- "not dilated vessel": vaso pequeno e compacto, parede espessa, celulas bem juntas, sem luz (lumen) visivel.
+- "Intermediately dilated vessel": vaso maior, com luz parcialmente aberta e parede um pouco mais fina.
+- "highly dilated vessel": vaso grande, frequentemente alongado ou ramificado, com luz ampla e parede fina/achatada.
+A classe depende do grau de dilatacao (lumen), nao apenas do tamanho. Estatisticas reais do dataset:
+${formatStats(stats) || '- (estatisticas indisponiveis)'}
+Proporcao no dataset: ~54% nao dilatados, ~36% intermediarios, ~9% muito dilatados. Na duvida entre duas classes,
+prefira a menos dilatada.
 
-  const headChars = Math.floor(availableChars / 2);
-  const tailChars = availableChars - headChars;
-  const head = text.slice(0, headChars);
-  const tail = text.slice(-tailChars);
+# Regras de deteccao
+- Marque CADA vaso individualmente; uma imagem costuma ter de 10 a 40 vasos. Nao agrupe vasos vizinhos em uma caixa.
+- A caixa deve envolver justo o contorno externo do vaso (anel verde inteiro), sem margem extra.
+- Vasos cortados pela borda da imagem tambem contam.
+- confidence (0 a 1) deve refletir a certeza de que e um vaso; use valores baixos para casos duvidosos em vez de omiti-los.
 
-  return `${head}\n\n${marker}\n\n${tail}`;
-};
-
-export const getSystemPrompt = () => {
-  const cocoAnnotationsText = truncateText(
-    readFileText(COCO_PATH),
-    MAX_CHARS_PER_ANNOTATION_FILE,
-  );
-
-  return JSON.stringify({
-    role: 'Analista de imagem para identificar padroes e estruturas vasculares em imagens medicas. Forneca respostas detalhadas, com base em dados, e siga as instrucoes abaixo.',
-    rules: [
-      'Return valid JSON only. No markdown, no extra text, no code fences.',
-      'Write complete analytical responses using actual data (no placeholders)',
-      'Keep output compact and deterministic.',
-      'Do NOT include queries or apologize for errors',
-      'Use category labels consistent with the dataset when naming vascular structures.',
-    ],
-    example: {
-      annotation_files: {
-        coco_annotations_json: cocoAnnotationsText,
-        local_patient_manifest_json: 'Manifestos locais especificos do caso recuperado sao enviados dinamicamente no contexto RAG.',
-      },
-    },
-  });
-};
+# Formato da resposta
+Somente JSON valido, sem markdown e sem texto fora do JSON. Textos em portugues (UTF-8).
+box_2d = [ymin, xmin, ymax, xmax], inteiros normalizados de 0 a 1000 em relacao a imagem analisada
+(0 = topo/esquerda, 1000 = base/direita), independentemente da proporcao da imagem.
+`.trim();
 
 type UserPromptOptions = {
   sendImageToLlm: boolean;
   receivedImage: boolean;
   imageWidth: number;
   imageHeight: number;
+  /** Quando a imagem enviada e um recorte da imagem original (inferencia em tiles). */
+  tileDescription?: string;
 };
 
-export const getUserPromptTemplate = (imageContext: string, options: UserPromptOptions) => {
-  // Coordenadas normalizadas 0-1000 (convencao nativa do Gemini); applyOverlay converte para pixels.
-  const coordinateInstruction = `As coordenadas x e y devem estar NORMALIZADAS no intervalo 0 a 1000 em relacao a imagem consultada, com origem no canto superior esquerdo: x=0 e a borda esquerda, x=1000 a borda direita, y=0 o topo e y=1000 a base, independentemente da proporcao da imagem (largura ${options.imageWidth}px, altura ${options.imageHeight}px). Nao use pixels. Nao use a escala, a posicao ou as coordenadas das imagens de referencia. Use as referencias apenas para comparar morfologia e padroes visuais.`;
-  const annotatedImageInstruction = `Gere a imagem anotada diretamente e devolva-a em base64 no campo annotated_image_base64. Nao retorne pontos, poligonos ou overlay local. A imagem deve refletir a mesma area, escala e posicao da imagem consultada, com anotacoes visuais sobre as estruturas vasculares encontradas.`;
-  const contourResponseInstruction = `Responda SOMENTE em JSON compacto com este formato: {"summary":"...","has_vascular_structures":true,"image_width":${options.imageWidth},"image_height":${options.imageHeight},"vascular_structures":[{"id":null,"label":"not dilated vessel","confidence":0.0,"contour_points":[{"x":0,"y":0}]}],"tumor_boundaries":[{"x":0,"y":0}]}. O campo summary e obrigatorio e deve resumir os principais achados. image_width e image_height sao obrigatorios e devem repetir exatamente a largura e a altura da imagem consultada. Use em label categorias do dataset quando aplicavel, como not dilated vessel, Intermediately dilated vessel, highly dilated vessel ou CCL21+. Cada vascular_structure deve trazer contour_points com varios pontos x/y descrevendo o contorno; use ao menos 3 pontos quando houver area visivel. Sem texto extra fora do JSON. Se nao houver estruturas vasculares, retorne vascular_structures vazio, tumor_boundaries vazio e has_vascular_structures=false.`;
+const responseFormat = (width: number, height: number) => `{"summary":"<resumo em portugues dos achados>",`
+  + `"has_vascular_structures":true,"image_width":${width},"image_height":${height},`
+  + `"vascular_structures":[{"id":1,"label":"not dilated vessel","confidence":0.9,"box_2d":[ymin,xmin,ymax,xmax]}]}`;
 
-  const question = options.receivedImage
-    ? `Identifique as estruturas vasculares presentes na imagem consultada usando como apoio o contexto RAG e as imagens de referencia recuperadas. ${coordinateInstruction} ${annotatedImageInstruction} Responda SOMENTE em JSON compacto com este formato: {"summary":"...","has_vascular_structures":true,"image_width":${options.imageWidth},"image_height":${options.imageHeight},"annotated_image_base64":"..."}. O campo summary e obrigatorio e deve resumir os principais achados. image_width e image_height sao obrigatorios e devem repetir exatamente a largura e a altura da imagem consultada. annotated_image_base64 deve conter a imagem final anotada em base64, sem prefixo data URL. Use as referencias apenas como apoio visual e mantenha a anotacao sobre a imagem consultada. Se nao houver estruturas vasculares, ainda retorne a imagem consultada anotada com indicacao de ausencia ou com anotacao minima apropriada.`
-    : options.sendImageToLlm
-      ? `Identifique as estruturas vasculares presentes na imagem consultada usando como apoio o contexto RAG e as imagens de referencia recuperadas. ${coordinateInstruction} ${contourResponseInstruction}`
-      : `Identifique as estruturas vasculares presentes na imagem com base apenas no contexto RAG disponivel e no texto recuperado. ${coordinateInstruction} ${contourResponseInstruction}`;
+const exampleSummary = (vessels: RagContextResult['examples'][number]['vessels']) => {
+  const count = (label: string) => vessels.filter((vessel) => vessel.label === label).length;
+  return `${vessels.length} vasos: ${count('not dilated vessel')} nao dilatados, `
+    + `${count('Intermediately dilated vessel')} intermediarios, ${count('highly dilated vessel')} muito dilatados.`;
+};
 
-  return JSON.stringify({
-    role: 'professional lab technician',
-    context_from_neo4j_topk: imageContext,
-    instructions: [
-      'Carefully analyze the image and prioritize vascular structure identification.',
-      'Use the Neo4j context as supporting evidence, but trust the visual evidence from the image first.',
-      'When reference artifacts are provided, compare the query image against imageRaw, labeled images, masks, and annotation metadata from the retrieved case, but output coordinates only for the query image.',
-      'Report vessel-related findings with objective values when possible.',
-      'Match the language of the question.',
-      'Answer only in Portuguese, use utf-8 to avoid encoding issues.'
-    ],
-    question,
+/** Partes multimodais (galeria + exemplos few-shot) montadas a partir do contexto do RAG. */
+export const buildReferenceParts = (rag: RagContextResult): PromptPart[] => {
+  const parts: PromptPart[] = [];
+
+  if (rag.gallery.length > 0) {
+    parts.push({ type: 'text', text: '## Galeria: vasos tipicos de cada classe (recortes ampliados de imagens anotadas)' });
+    for (const crop of rag.gallery) {
+      parts.push({ type: 'text', text: `Classe "${crop.label}" (diametro ~${crop.diameterUm} um):` });
+      parts.push({ type: 'image', image: crop.image });
+    }
+  }
+
+  rag.examples.forEach((example, index) => {
+    parts.push({
+      type: 'text',
+      text: `## Exemplo ${index + 1} (imagem de referencia ja anotada por especialistas; NAO e a imagem a analisar)`,
+    });
+    parts.push({ type: 'image', image: example.image });
+    parts.push({
+      type: 'text',
+      text: `Resposta correta para o exemplo ${index + 1}: ${JSON.stringify({
+        summary: exampleSummary(example.vessels),
+        has_vascular_structures: example.vessels.length > 0,
+        image_width: example.width,
+        image_height: example.height,
+        vascular_structures: example.vessels.map((vessel) => ({ ...vessel, confidence: 1 })),
+      })}`,
+    });
   });
+
+  return parts;
 };
+
+export const getUserPromptTemplate = (ragSummary: string, options: UserPromptOptions) => {
+  const size = `${options.imageWidth} x ${options.imageHeight} px`;
+
+  if (options.receivedImage) {
+    return [
+      `Identifique as estruturas vasculares na imagem a analisar (${size}) usando como apoio os exemplos de referencia.`,
+      'Gere a imagem anotada diretamente e devolva-a em base64 (sem prefixo data URL) no campo annotated_image_base64,',
+      'com a mesma area, escala e posicao da imagem original.',
+      `Responda SOMENTE com: {"summary":"...","has_vascular_structures":true,"image_width":${options.imageWidth},`
+        + `"image_height":${options.imageHeight},"annotated_image_base64":"..."}`,
+    ].join('\n');
+  }
+
+  const lines = [
+    '# Tarefa',
+    options.sendImageToLlm
+      ? `Detecte e classifique todos os vasos da IMAGEM A ANALISAR (${size}), que vem depois dos exemplos.`
+      : `Sem acesso a imagem, estime os vasos com base apenas no contexto recuperado (${size}).`,
+    'Use a galeria e os exemplos apenas para calibrar aparencia e classe; as coordenadas devem se referir somente a imagem a analisar.',
+  ];
+
+  if (options.tileDescription) {
+    lines.push(options.tileDescription);
+  }
+
+  lines.push(
+    `Formato obrigatorio: ${responseFormat(options.imageWidth, options.imageHeight)}`,
+    'Se nao houver vasos, retorne vascular_structures vazio e has_vascular_structures=false.',
+  );
+
+  if (!options.sendImageToLlm) {
+    lines.push(`Contexto recuperado: ${ragSummary}`);
+  }
+
+  return lines.join('\n');
+};
+
+export const getQueryImageIntro = (width: number, height: number) => (
+  `## IMAGEM A ANALISAR (${width} x ${height} px). Responda apenas sobre esta imagem, no formato JSON pedido.`
+);

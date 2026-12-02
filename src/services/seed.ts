@@ -1,349 +1,174 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import type { Session } from 'neo4j-driver';
-import { ImageSeedTransformService } from './image.seed.transform.ts';
+import neo4j from 'neo4j-driver';
 import { Neo4jService } from './neo4j.service.ts';
-import { getImageSignatureFromImageBuffer } from './image.signature.ts';
+import { getHeldOutPatients, loadDataset, type DatasetImage } from './dataset.ts';
+import { computeImageEmbedding, EMBEDDING_VERSION } from './vision.features.ts';
+import {
+  boundsToBox2d,
+  cocoBboxToBounds,
+  normalizePoint,
+  simplifyPolygon,
+  VESSEL_CATEGORY_IDS,
+} from './geometry.ts';
 
-type CocoImage = {
-  id: number;
-  file_name: string;
-  width: number;
-  height: number;
-  license?: number;
-  date_captured?: string;
-};
-
-type CocoAnnotation = {
-  id: number;
-  image_id: number;
-  category_id: number;
-  bbox?: number[];
-  area?: number;
-  iscrowd?: number;
-  segmentation?: unknown;
-};
-
-type CocoCategory = {
-  id: number;
-  name: string;
-  supercategory?: string;
-};
-
-type CocoFile = {
-  images: CocoImage[];
-  annotations: CocoAnnotation[];
-  categories: CocoCategory[];
-};
-
-type DcisEntry = {
-  id: number;
-  key?: number;
-  file_name?: string;
-  width?: number;
-  height?: number;
-  mpp?: number;
-  global_x?: number;
-  global_y?: number;
-};
-
-type LocalTileEntry = DcisEntry & {
-  local_patient_folder: string;
-  local_relative_file_name: string | null;
-};
-
-const COCO_PATH = path.resolve(process.cwd(), 'data/annotations/COCO_annotations.json');
-const DCIS_ROOT = path.resolve(process.cwd(), 'data/annotations/DCIS');
-const IMAGES_ROOT = path.resolve(process.cwd(), 'data/images');
-const IMAGES_RAW_ROOT = path.resolve(process.cwd(), 'data/imagesRaw');
-const HELD_OUT_LOCAL_PATIENT_FOLDERS = new Set(['Patient_001']);
+// Modelo do grafo:
+//   (:Patient {id})<-[:FROM_PATIENT]-(:Image {id, embedding, contagens por classe, ...})
+//   (:Annotation {box_2d, polygon_norm_json, area_px, ...})-[:BELONGS_TO_IMAGE]->(:Image)
+//   (:Annotation)-[:HAS_CATEGORY]->(:Category {estatisticas de tamanho})
+// Indice vetorial `image_embedding` (cosseno) para a busca de imagens semelhantes.
+// O paciente de holdout (RAG_HOLDOUT_PATIENTS, padrao Patient_001) NAO entra no grafo:
+// ele e o conjunto de teste do script de avaliacao.
 
 const BATCH_SIZE = Number(process.env.NEO4J_SEED_BATCH_SIZE ?? 300);
-const CLEAR_EXISTING = (process.env.NEO4J_SEED_CLEAR ?? 'false').toLowerCase() === 'true';
-const imageSeedTransformService = new ImageSeedTransformService();
+const MAX_POLYGON_POINTS = 16;
 
-const readJsonFile = <T,>(filePath: string): T => {
-  const raw = readFileSync(filePath, 'utf-8');
-  return JSON.parse(raw) as T;
+const percentile = (sorted: number[], p: number) => (sorted.length === 0
+  ? 0
+  : sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))))]);
+
+const equivalentDiameterUm = (areaPx: number, mpp: number) => 2 * Math.sqrt(areaPx / Math.PI) * mpp;
+
+const buildImageRow = async (image: DatasetImage) => {
+  const embedding = await computeImageEmbedding(readFileSync(image.rawPath));
+  const countByCategory = (categoryId: number) => image.annotations.filter((a) => a.categoryId === categoryId).length;
+  const ccl21Area = image.annotations.filter((a) => a.categoryId === 4).reduce((sum, a) => sum + a.area, 0);
+
+  return {
+    id: image.id,
+    coco_id: image.cocoId,
+    patient: image.patient,
+    // Caminhos ficam relativos a raiz do projeto (o RAG resolve a partir de process.cwd()).
+    raw_path: path.relative(process.cwd(), image.rawPath).replaceAll('\\', '/'),
+    width: image.width,
+    height: image.height,
+    mpp: image.mpp,
+    global_x: image.globalX,
+    global_y: image.globalY,
+    embedding,
+    embedding_version: EMBEDDING_VERSION,
+    count_not_dilated: countByCategory(1),
+    count_intermediate: countByCategory(2),
+    count_highly_dilated: countByCategory(3),
+    vessel_count: countByCategory(1) + countByCategory(2) + countByCategory(3),
+    ccl21_area_ratio: Math.min(1, ccl21Area / (image.width * image.height)),
+  };
 };
 
-const listManifestPaths = (rootPath: string): string[] => {
-  const manifests: string[] = [];
-  const stack = [rootPath];
+const buildAnnotationRows = (image: DatasetImage) => image.annotations.map((annotation) => {
+  const bounds = cocoBboxToBounds(annotation.bbox);
+  const simplified = simplifyPolygon(annotation.polygon, MAX_POLYGON_POINTS)
+    .map((point) => normalizePoint(point, image.width, image.height));
 
-  while (stack.length > 0) {
-    const currentPath = stack.pop();
-    if (!currentPath || !existsSync(currentPath)) {
-      continue;
-    }
+  return {
+    id: neo4j.int(annotation.id),
+    image_id: image.id,
+    category_id: neo4j.int(annotation.categoryId),
+    is_vessel: annotation.categoryId in VESSEL_CATEGORY_IDS,
+    box_2d: boundsToBox2d(bounds, image.width, image.height),
+    bbox_px_json: JSON.stringify(annotation.bbox.map((value) => Math.round(value))),
+    polygon_norm_json: JSON.stringify(simplified),
+    centroid_x: Math.round(((bounds.minX + bounds.maxX) / 2 / image.width) * 1000),
+    centroid_y: Math.round(((bounds.minY + bounds.maxY) / 2 / image.height) * 1000),
+    area_px: annotation.area,
+    area_ratio: annotation.area / (image.width * image.height),
+    diameter_um: equivalentDiameterUm(annotation.area, image.mpp),
+  };
+});
 
-    for (const entry of readdirSync(currentPath, { withFileTypes: true })) {
-      const entryPath = path.join(currentPath, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(entryPath);
-        continue;
-      }
+const buildCategoryRows = (dataset: ReturnType<typeof loadDataset>) => dataset.categories.map((category) => {
+  // Estatisticas sobre TODO o COCO (608 imagens), excluindo o paciente de holdout.
+  const annotations = dataset.allAnnotations.filter((a) => a.category_id === category.id && !a.imageHeldOut);
+  const diameters = annotations.map((a) => equivalentDiameterUm(a.area, 0.5)).sort((x, y) => x - y);
+  const aspects = annotations
+    .map((a) => Math.max(a.bbox[2], a.bbox[3]) / Math.max(1, Math.min(a.bbox[2], a.bbox[3])))
+    .sort((x, y) => x - y);
 
-      if (entry.isFile() && /^DCIS\.Patient_\d+\.2\.json$/i.test(entry.name)) {
-        manifests.push(entryPath);
-      }
-    }
-  }
-
-  return manifests.sort((left, right) => left.localeCompare(right));
-};
-
-const loadLocalTileEntries = (): LocalTileEntry[] => {
-  const manifestPaths = listManifestPaths(DCIS_ROOT);
-
-  if (manifestPaths.length === 0) {
-    throw new Error(`Nenhum manifesto local foi encontrado em ${DCIS_ROOT}.`);
-  }
-
-  return manifestPaths.flatMap((manifestPath) => {
-    const patientFolder = path.basename(path.dirname(manifestPath));
-    const localPrefix = path.posix.join('DCIS', patientFolder);
-
-    return readJsonFile<DcisEntry[]>(manifestPath).map((entry) => ({
-      ...entry,
-      local_patient_folder: patientFolder,
-      local_relative_file_name: entry.file_name
-        ? path.posix.join(localPrefix, imageSeedTransformService.normalizeFileName(entry.file_name))
-        : null,
-    }));
-  });
-};
-
-const resolveLocalImageBinaryPath = (localRelativeFileName: string | null): string | null => {
-  if (!localRelativeFileName) {
-    return null;
-  }
-
-  const candidateRaw = path.resolve(IMAGES_RAW_ROOT, localRelativeFileName);
-  if (existsSync(candidateRaw)) {
-    return candidateRaw;
-  }
-
-  const normalizedFileName = localRelativeFileName;
-  const ext = path.extname(normalizedFileName) || '.png';
-  const base = path.basename(normalizedFileName, ext);
-  const fallbackName = `${base}_rgb_labels${ext}`;
-  const candidateByFallback = path.resolve(IMAGES_ROOT, path.dirname(normalizedFileName), fallbackName);
-
-  if (existsSync(candidateByFallback)) {
-    return candidateByFallback;
-  }
-
-  return null;
-};
-
-const createConstraints = async (neo4jService: Neo4jService, session: Session) => {
-  await neo4jService.executeWrite(session, 'CREATE CONSTRAINT image_id IF NOT EXISTS FOR (n:Image) REQUIRE n.id IS UNIQUE');
-  await neo4jService.executeWrite(session, 'CREATE CONSTRAINT annotation_id IF NOT EXISTS FOR (n:Annotation) REQUIRE n.id IS UNIQUE');
-  await neo4jService.executeWrite(session, 'CREATE CONSTRAINT category_id IF NOT EXISTS FOR (n:Category) REQUIRE n.id IS UNIQUE');
-  await neo4jService.executeWrite(session, 'CREATE CONSTRAINT tile_id IF NOT EXISTS FOR (n:Tile) REQUIRE n.id IS UNIQUE');
-};
+  return {
+    id: neo4j.int(category.id),
+    name: category.name,
+    supercategory: category.supercategory ?? null,
+    annotation_count: annotations.length,
+    diameter_um_p10: Math.round(percentile(diameters, 0.1)),
+    diameter_um_p50: Math.round(percentile(diameters, 0.5)),
+    diameter_um_p90: Math.round(percentile(diameters, 0.9)),
+    aspect_ratio_p50: Math.round(percentile(aspects, 0.5) * 100) / 100,
+    aspect_ratio_p90: Math.round(percentile(aspects, 0.9) * 100) / 100,
+  };
+});
 
 const main = async () => {
-  const coco = readJsonFile<CocoFile>(COCO_PATH);
-  const allLocalTileEntries = loadLocalTileEntries();
-  const heldOutTileEntries = allLocalTileEntries.filter((entry) => HELD_OUT_LOCAL_PATIENT_FOLDERS.has(entry.local_patient_folder));
-  const dcis = allLocalTileEntries.filter((entry) => !HELD_OUT_LOCAL_PATIENT_FOLDERS.has(entry.local_patient_folder));
-  const heldOutImageIds = new Set(heldOutTileEntries.map((entry) => entry.id));
-  const seededImages = coco.images.filter((image) => !heldOutImageIds.has(image.id));
-  const seededAnnotations = coco.annotations.filter((annotation) => !heldOutImageIds.has(annotation.image_id));
+  const dataset = loadDataset();
+  const heldOut = getHeldOutPatients();
+  const seededImages = dataset.images.filter((image) => !heldOut.has(image.patient));
   const neo4jService = new Neo4jService();
-  const localTileByImageId = new Map(dcis.map((entry) => [entry.id, entry]));
 
   await neo4jService.verifyConnectivity();
-
   const session = neo4jService.createSession();
 
   try {
-    if (CLEAR_EXISTING) {
-      await neo4jService.executeWrite(session, 'MATCH (n) DETACH DELETE n');
-      console.log('[seed] Banco limpo (NEO4J_SEED_CLEAR=true).');
+    // O seed reconstroi o grafo inteiro: remove tambem nos do modelo antigo (Tile, sig_*).
+    await neo4jService.executeWrite(session, `
+      MATCH (n) WHERE n:Image OR n:Annotation OR n:Category OR n:Tile OR n:Patient
+      DETACH DELETE n
+    `);
+    await neo4jService.executeWrite(session, 'DROP INDEX image_embedding IF EXISTS');
+    console.log(`[seed] Holdout: ${[...heldOut].join(', ')} | imagens no RAG=${seededImages.length} de ${dataset.images.length}`);
+
+    for (const statement of [
+      'CREATE CONSTRAINT image_id IF NOT EXISTS FOR (n:Image) REQUIRE n.id IS UNIQUE',
+      'CREATE CONSTRAINT annotation_id IF NOT EXISTS FOR (n:Annotation) REQUIRE n.id IS UNIQUE',
+      'CREATE CONSTRAINT category_id IF NOT EXISTS FOR (n:Category) REQUIRE n.id IS UNIQUE',
+      'CREATE CONSTRAINT patient_id IF NOT EXISTS FOR (n:Patient) REQUIRE n.id IS UNIQUE',
+      'CREATE INDEX annotation_vessel IF NOT EXISTS FOR (n:Annotation) ON (n.is_vessel)',
+    ]) {
+      await neo4jService.executeWrite(session, statement);
     }
 
-    console.log(`[seed] Holdout local: ${Array.from(HELD_OUT_LOCAL_PATIENT_FOLDERS).join(', ')} | imagens excluidas=${heldOutImageIds.size}`);
-
-    await createConstraints(neo4jService, session);
-
-    const categoriesRows = coco.categories.map((category) => ({
-      id: category.id,
-      name: category.name,
-      supercategory: category.supercategory ?? null,
-      raw_json: JSON.stringify(category),
-    }));
-
-    await neo4jService.runBatched(
-      session,
-      `
+    await neo4jService.runBatched(session, `
       UNWIND $rows AS row
       MERGE (c:Category {id: row.id})
-      SET c.name = row.name,
-          c.supercategory = row.supercategory,
-          c.raw_json = row.raw_json
-      `,
-      categoriesRows,
-      { batchSize: BATCH_SIZE, label: 'categorias' },
-    );
+      SET c += row
+    `, buildCategoryRows(dataset), { batchSize: BATCH_SIZE, label: 'categorias' });
 
-    const imageRows = await Promise.all(seededImages.map(async (image) => {
-      const row = imageSeedTransformService.toSeedImageRow(image);
-      const localTileEntry = localTileByImageId.get(row.id);
-      const imageBinaryPath = resolveLocalImageBinaryPath(localTileEntry?.local_relative_file_name ?? null);
-
-      if (!imageBinaryPath) {
-        return {
-          ...row,
-          sig_mean: null,
-          sig_std: null,
-          sig_len: null,
-          sig_m0: null,
-          sig_m1: null,
-          sig_m2: null,
-          sig_m3: null,
-          sig_m4: null,
-          sig_m5: null,
-          sig_m6: null,
-          sig_m7: null,
-        };
-      }
-
-      const signature = await getImageSignatureFromImageBuffer(readFileSync(imageBinaryPath));
-
-      return {
-        ...row,
-        sig_mean: signature.mean,
-        sig_std: signature.std,
-        sig_len: signature.byteLength,
-        sig_m0: signature.bands[0] ?? null,
-        sig_m1: signature.bands[1] ?? null,
-        sig_m2: signature.bands[2] ?? null,
-        sig_m3: signature.bands[3] ?? null,
-        sig_m4: signature.bands[4] ?? null,
-        sig_m5: signature.bands[5] ?? null,
-        sig_m6: signature.bands[6] ?? null,
-        sig_m7: signature.bands[7] ?? null,
-      };
-    }));
-
-    await neo4jService.runBatched(
-      session,
-      `
+    const imageRows = await Promise.all(seededImages.map(buildImageRow));
+    await neo4jService.runBatched(session, `
       UNWIND $rows AS row
+      MERGE (p:Patient {id: row.patient})
       MERGE (i:Image {id: row.id})
-      SET i.file_name = row.file_name,
-          i.width = row.width,
-          i.height = row.height,
-          i.license = row.license,
-          i.date_captured = row.date_captured,
-          i.sig_mean = row.sig_mean,
-          i.sig_std = row.sig_std,
-          i.sig_len = row.sig_len,
-          i.sig_m0 = row.sig_m0,
-          i.sig_m1 = row.sig_m1,
-          i.sig_m2 = row.sig_m2,
-          i.sig_m3 = row.sig_m3,
-          i.sig_m4 = row.sig_m4,
-          i.sig_m5 = row.sig_m5,
-          i.sig_m6 = row.sig_m6,
-          i.sig_m7 = row.sig_m7,
-          i.raw_json = row.raw_json
-      `,
-      imageRows,
-      { batchSize: BATCH_SIZE, label: 'imagens' },
-    );
+      SET i += row
+      MERGE (i)-[:FROM_PATIENT]->(p)
+    `, imageRows, { batchSize: BATCH_SIZE, label: 'imagens' });
 
-    const annotationRows = seededAnnotations.map((annotation) => ({
-      id: annotation.id,
-      image_id: annotation.image_id,
-      category_id: annotation.category_id,
-      area: annotation.area ?? null,
-      iscrowd: annotation.iscrowd ?? null,
-      bbox_json: JSON.stringify(annotation.bbox ?? null),
-      segmentation_json: JSON.stringify(annotation.segmentation ?? null),
-      raw_json: JSON.stringify(annotation),
-    }));
-
-    await neo4jService.runBatched(
-      session,
-      `
+    await neo4jService.runBatched(session, `
       UNWIND $rows AS row
-      MERGE (a:Annotation {id: row.id})
-      SET a.image_id = row.image_id,
-          a.category_id = row.category_id,
-          a.area = row.area,
-          a.iscrowd = row.iscrowd,
-          a.bbox_json = row.bbox_json,
-          a.segmentation_json = row.segmentation_json,
-          a.raw_json = row.raw_json
-      WITH a, row
       MATCH (i:Image {id: row.image_id})
-      MERGE (a)-[:BELONGS_TO_IMAGE]->(i)
-      WITH a, row
       MATCH (c:Category {id: row.category_id})
+      MERGE (a:Annotation {id: row.id})
+      SET a += row
+      MERGE (a)-[:BELONGS_TO_IMAGE]->(i)
       MERGE (a)-[:HAS_CATEGORY]->(c)
-      `,
-      annotationRows,
-      { batchSize: BATCH_SIZE, label: 'anotacoes' },
-    );
+    `, seededImages.flatMap(buildAnnotationRows), { batchSize: BATCH_SIZE, label: 'anotacoes' });
 
-    const tileRows = dcis.map((entry) => ({
-      id: entry.id,
-      key: entry.key ?? null,
-      file_name: entry.file_name ? imageSeedTransformService.normalizeFileName(entry.file_name) : null,
-      local_patient_folder: entry.local_patient_folder,
-      local_relative_file_name: entry.local_relative_file_name,
-      width: entry.width ?? null,
-      height: entry.height ?? null,
-      mpp: entry.mpp ?? null,
-      global_x: entry.global_x ?? null,
-      global_y: entry.global_y ?? null,
-      raw_json: JSON.stringify(entry),
-    }));
+    // Dimensao vem do proprio embedding (numero calculado aqui, nao entrada externa).
+    const dimensions = imageRows[0]?.embedding.length ?? 0;
+    if (dimensions > 0) {
+      await neo4jService.executeWrite(session, `
+        CREATE VECTOR INDEX image_embedding IF NOT EXISTS
+        FOR (i:Image) ON (i.embedding)
+        OPTIONS { indexConfig: { \`vector.dimensions\`: ${Math.trunc(dimensions)}, \`vector.similarity_function\`: 'cosine' } }
+      `);
+      await neo4jService.executeWrite(session, 'CALL db.awaitIndexes(120)');
+    }
 
-    await neo4jService.runBatched(
-      session,
-      `
-      UNWIND $rows AS row
-      MERGE (t:Tile {id: row.id})
-      SET t.key = row.key,
-          t.file_name = row.file_name,
-          t.local_patient_folder = row.local_patient_folder,
-          t.local_relative_file_name = row.local_relative_file_name,
-          t.width = row.width,
-          t.height = row.height,
-          t.mpp = row.mpp,
-          t.global_x = row.global_x,
-          t.global_y = row.global_y,
-          t.raw_json = row.raw_json
-      WITH t, row
-        MATCH (i:Image {id: row.id})
-      MERGE (t)-[:REFERS_TO_IMAGE]->(i)
-      `,
-      tileRows,
-      { batchSize: BATCH_SIZE, label: 'tiles' },
-    );
-
-    const countsResult = await neo4jService.executeRead(
-      session,
-      `
-      MATCH (i:Image)
-      WITH count(i) AS images
-      MATCH (a:Annotation)
-      WITH images, count(a) AS annotations
-      MATCH (c:Category)
-      WITH images, annotations, count(c) AS categories
-      MATCH (t:Tile)
-      RETURN images, annotations, categories, count(t) AS tiles
-      `,
-    );
-
-    const stats = countsResult.records[0]?.toObject() ?? {};
-    console.log('[seed] Finalizado com sucesso.');
-    console.log('[seed] Contagens:', stats);
+    const counts = await neo4jService.executeRead(session, `
+      CALL () { MATCH (i:Image) RETURN count(i) AS images }
+      CALL () { MATCH (a:Annotation) RETURN count(a) AS annotations }
+      CALL () { MATCH (p:Patient) RETURN count(p) AS patients }
+      RETURN images, annotations, patients
+    `);
+    console.log('[seed] Finalizado. Dimensao do embedding:', dimensions);
+    console.log('[seed] Contagens:', counts.records[0]?.toObject());
   } finally {
     await session.close();
     await neo4jService.close();

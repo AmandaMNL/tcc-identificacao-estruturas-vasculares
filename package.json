@@ -13,6 +13,8 @@
     "neo4j:down": "docker compose down",
     "neo4j:seed": "node --env-file=.env --import tsx src/services/seed.ts",
     "data:prepare": "node --import tsx src/scripts/prepare.data.ts",
+    "evaluate": "node --env-file=.env --import tsx src/scripts/evaluate.ts",
+    "test:unit": "node --test --import tsx tests/metrics.test.ts tests/geometry.test.ts tests/graph.test.ts",
     "analyze:image": "node --env-file=.env --import tsx src/index.ts",
     "analyze:image:debug": "node --inspect --env-file=.env --import tsx src/index.ts",
     "langgraph:serve": "npx @langchain/langgraph-cli@latest dev"

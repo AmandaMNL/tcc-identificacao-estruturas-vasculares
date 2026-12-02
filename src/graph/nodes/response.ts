@@ -24,8 +24,14 @@ const buildReplyText = (state: GraphState): string => {
       lines.push(`Estruturas vasculares: ${parsed.has_vascular_structures ? 'sim' : 'não'}`);
     }
 
+    // Agrupa por classe: imagens costumam ter dezenas de vasos.
+    const byLabel = new Map<string, number[]>();
     for (const s of parsed.vascular_structures ?? []) {
-      lines.push(`- ${s.label} (confiança ${(s.confidence * 100).toFixed(0)}%)`);
+      byLabel.set(s.label, [...(byLabel.get(s.label) ?? []), s.confidence]);
+    }
+    for (const [label, confidences] of byLabel) {
+      const mean = confidences.reduce((sum, value) => sum + value, 0) / confidences.length;
+      lines.push(`- ${label}: ${confidences.length} (confiança média ${(mean * 100).toFixed(0)}%)`);
     }
   } catch {
     lines.push(state.llmResponse);
