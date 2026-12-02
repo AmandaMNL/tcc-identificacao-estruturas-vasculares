@@ -82,6 +82,15 @@ export const buildReferenceParts = (rag: RagContextResult): PromptPart[] => {
     }
   }
 
+  if (rag.examples.length > 0) {
+    // Sem isso o modelo copiava `confidence: 1` dos gabaritos e a confianca perdia o sentido.
+    parts.push({
+      type: 'text',
+      text: 'Os gabaritos dos exemplos abaixo nao trazem confidence porque foram anotados por especialistas. '
+        + 'Na SUA resposta, inclua confidence para cada vaso, refletindo sua certeza real (use valores menores para casos duvidosos).',
+    });
+  }
+
   rag.examples.forEach((example, index) => {
     parts.push({
       type: 'text',
@@ -95,7 +104,7 @@ export const buildReferenceParts = (rag: RagContextResult): PromptPart[] => {
         has_vascular_structures: example.vessels.length > 0,
         image_width: example.width,
         image_height: example.height,
-        vascular_structures: example.vessels.map((vessel) => ({ ...vessel, confidence: 1 })),
+        vascular_structures: example.vessels,
       })}`,
     });
   });

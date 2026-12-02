@@ -91,6 +91,8 @@ test('grafo envia exemplos few-shot + imagem e devolve vasos validados em box_2d
   const texts = parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
   assert.match(texts, /Resposta correta para o exemplo 1/);
   assert.match(texts, /"box_2d":\[100,100,200,150\]/);
+  // Gabaritos nao levam confidence (o modelo copiava o valor 1 dos exemplos).
+  assert.doesNotMatch(texts, /Resposta correta[^\n]*"confidence"/);
   assert.match(texts, /IMAGEM A ANALISAR/);
 });
 

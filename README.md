@@ -21,28 +21,40 @@ O projeto hoje trabalha com dois modos principais:
 
 ## O que cada configuração faz
 
-As principais configurações ficam em [src/config.ts](../src/config.ts).
+As principais configurações ficam em [src/config.ts](src/config.ts).
 
-- `openrouterKey`: chave da API da OpenRouter, lida do ambiente.
-- `baseUrl`: endpoint base da OpenRouter.
-- `httpReferer` e `xTitle`: cabeçalhos usados pela OpenRouter para identificação da aplicação.
-- `models`: lista de modelos candidatos. O primeiro modelo da lista é o escolhido pelo cliente atual.
-- `provider.sort.by`: critério de seleção de provedor. Hoje está em `throughput` para priorizar resposta mais rápida.
-- `provider.sort.partition`: particionamento do provedor. Está como `none`.
-- `temperature`: controla aleatoriedade da saída. Quanto menor, mais determinística tende a ser a resposta.
-- `maxTokens`: limite máximo de tokens de saída.
-- `topK`: quantidade de resultados recuperados pelo RAG.
-- `defaultImagePath`: caminho padrão caso uma imagem não seja informada externamente.
-- `sendImageToLlm`: define se a imagem de entrada será enviada ao modelo.
-- `receviedImage`: define se a saída esperada é uma imagem anotada gerada pela LLM.
-- `maxAttempts`: número máximo de tentativas com retry.
-- `baseRetryDelayMs`: atraso base entre retries.
+Quase todas podem ser ajustadas pelo `.env`, sem mexer no código (veja `.env.exemplo`):
 
-Observação importante: o nome `receviedImage` mantém o typo do arquivo atual. O comportamento, porém, é claro: quando esse valor está `true`, a saída esperada é uma imagem anotada; quando está `false`, a saída esperada é um JSON com contornos.
+| Campo no `config.ts` | Variável no `.env` | Padrão | O que faz |
+|---|---|---|---|
+| `openrouterKey` | `OPENROUTER_API_KEY` | — | Chave da OpenRouter |
+| `httpReferer`, `xTitle` | `OPENROUTER_HTTP_REFERER`, `OPENROUTER_X_TITLE` | — | Cabeçalhos de identificação da aplicação |
+| `models[0]` | `LLM_MODEL` | `google/gemini-3.1-flash-image` | Modelo usado na análise |
+| `temperature` | `LLM_TEMPERATURE` | `0.1` | Aleatoriedade; baixa para respostas estáveis |
+| `maxTokens` | `OPENROUTER_MAX_TOKENS` | `32000` | Limite de tokens de saída |
+| `topK` | `RAG_EXAMPLES` | `2` | Imagens semelhantes enviadas como exemplos |
+| `ragGalleryPerClass` | `RAG_GALLERY_PER_CLASS` | `2` | Recortes de vasos por classe na galeria |
+| `exampleImageMaxSide` | `RAG_EXAMPLE_MAX_SIDE` | `1280` | Lado maior (px) das imagens de exemplo |
+| `tileColumns`, `tileRows` | `LLM_TILE_COLUMNS`, `LLM_TILE_ROWS` | `1`, `1` | Divisão da imagem em recortes |
+| `tileOverlap` | `LLM_TILE_OVERLAP` | `0.12` | Sobreposição entre recortes |
+| `sendImageToLlm` | `LLM_SEND_IMAGE` | `true` | Envia a imagem ao modelo |
+| `receivedImage` | `LLM_RECEIVED_IMAGE` | `false` | `true`: o modelo devolve a imagem anotada; `false`: devolve caixas e o código desenha o overlay |
+| — | `RAG_HOLDOUT_PATIENTS` | `Patient_001` | Pacientes fora do RAG (conjunto de teste) |
+| `maxAttempts`, `baseRetryDelayMs` | — | `3`, `2000` | Tentativas e atraso entre retries |
+
+## Como rodar
+
+1. Copie `.env.exemplo` para `.env` e preencha `OPENROUTER_API_KEY`. O `.env` está no `.gitignore` e não deve ser commitado (o repositório é público).
+2. `npm install`
+3. `npm run neo4j:up` (precisa do Docker Desktop aberto) e `npm run neo4j:seed`
+4. `npm run langgraph:serve` e abra https://smith.langchain.com/studio?baseUrl=http://localhost:2024
+5. No grafo `tcc`, aba **Chat**, anexe uma imagem. Para um teste justo, use uma de `data/imagesRaw/DCIS/Patient_001/`, que fica fora do RAG.
+
+Para conferir se a chave é aceita sem gastar crédito: `GET https://openrouter.ai/api/v1/key` com o cabeçalho `Authorization: Bearer <chave>`. Uma resposta 401 indica chave inválida ou expirada.
 
 ## Como funciona a integração com OpenRouter e LangChain
 
-A integração com OpenRouter está concentrada em [src/services/openrouter.service.ts](../src/services/openrouter.service.ts).
+A integração com OpenRouter está concentrada em [src/services/openrouter.service.ts](src/services/openrouter.service.ts).
 
 ### Papel do LangChain
 
@@ -78,7 +90,7 @@ Isso foi necessário porque o modelo às vezes responde com cercas markdown, tex
 
 ## Como o prompt JSON foi montado
 
-O prompt é construído em [src/prompts/image.analiser.ts](../src/prompts/image.analiser.ts).
+O prompt é construído em [src/prompts/image.analiser.ts](src/prompts/image.analiser.ts).
 
 ### Estrutura geral
 
@@ -203,6 +215,22 @@ Opções úteis:
 - `--mode oracle`: usa o próprio gabarito como predição. Valida as métricas (detecção = 100%) e mede o teto da aproximação caixa → elipse: Dice de máscara de 76,4% nas 10 imagens de holdout (239 vasos).
 
 Para comparar configurações, altere as variáveis do `.env` (`LLM_MODEL`, `RAG_EXAMPLES`, `LLM_TILE_COLUMNS` etc.) e rode a avaliação com rótulos diferentes.
+
+### Primeiro resultado real (02/12/2026)
+
+Teste manual pelo Studio com `Patient_001/10.png` (16 vasos no gabarito: 12 não dilatados e 4 intermediários), modelo `google/gemini-3.1-flash-image`, imagem inteira e 2 exemplos do RAG:
+
+- 14 vasos detectados (10 não dilatados e 4 intermediários);
+- 10 das 14 caixas coincidem com o gabarito (IoU ≥ 0,5): precisão ≈ 71% e recall ≈ 63%;
+- as caixas não foram copiadas dos exemplos (IoU médio de 0,04 e 0,004 com as imagens de exemplo).
+
+É uma única imagem, então serve só como verificação de funcionamento; o número que vale para o TCC é o da avaliação completa nas 10 imagens. Esse teste também revelou que o modelo copiava `confidence: 1` dos gabaritos dos exemplos; os exemplos agora vão sem confiança, com instrução explícita para o modelo estimá-la.
+
+### Próximos experimentos sugeridos
+
+- Comparar o modelo atual, voltado a geração de imagens, com variantes comuns do Gemini (por exemplo `google/gemini-3.8-flash` e `google/gemini-3.1-pro-preview`), que tendem a localizar objetos melhor.
+- Testar `LLM_TILE_COLUMNS=2` para vasos pequenos.
+- Variar `RAG_EXAMPLES` (0, 1, 2, 3) para medir o ganho real dos exemplos few-shot.
 
 ## Como o TypeScript e Node.js são usados
 
